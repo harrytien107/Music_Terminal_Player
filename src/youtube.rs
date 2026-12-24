@@ -1,11 +1,11 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Output, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -383,26 +383,142 @@ fn youtube_auth_arguments(
     }
 }
 
+fn detect_js_runtimes_in_path(path_env: Option<&OsStr>) -> Vec<&'static str> {
+    let Some(path_env) = path_env else {
+        return Vec::new();
+    };
+    let directories: Vec<PathBuf> = std::env::split_paths(path_env).collect();
+    let candidates: [(&str, &[&str]); 4] = [
+        ("deno", &["deno.exe", "deno"]),
+        ("node", &["node.exe", "node"]),
+        ("bun", &["bun.exe", "bun"]),
+        ("quickjs", &["qjs.exe", "quickjs.exe", "qjs", "quickjs"]),
+    ];
+    candidates
+        .into_iter()
+        .filter_map(|(runtime, names)| {
+            directories
+                .iter()
+                .any(|dir| names.iter().any(|name| dir.join(name).is_file()))
+                .then_some(runtime)
+        })
+        .collect()
+}
+
+fn detected_js_runtimes() -> Vec<&'static str> {
+    detect_js_runtimes_in_path(std::env::var_os("PATH").as_deref())
+}
+
+fn is_unsupported_js_runtimes_error(stderr: &[u8]) -> bool {
+    let message = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    message.contains("--js-runtimes")
+        && (message.contains("no such option") || message.contains("unrecognized arguments"))
+}
+
+fn youtube_anonymous_extractor_attempts() -> [Option<&'static str>; 2] {
+    // Let yt-dlp's maintained default client chain run first without login or cookies,
+    // then fall back to verified anonymous clients if YouTube experiments break defaults.
+    [
+        None,
+        Some("youtube:player_client=tv_simply,android_vr,web_embedded"),
+    ]
+}
+
 fn append_youtube_auth_options(
     command: &mut Command,
     auth: &YouTubeAuthentication,
     thorium_root: Option<&Path>,
-    use_android_client: bool,
+    anonymous_extractor_args: Option<&str>,
+    js_runtimes: &[&str],
 ) -> Result<()> {
     command.args(youtube_auth_arguments(auth, thorium_root)?);
-    if use_android_client && *auth == YouTubeAuthentication::None {
-        command.args(["--extractor-args", youtube_extractor_args()]);
+    for runtime in js_runtimes {
+        command.args(["--js-runtimes", runtime]);
+    }
+    if *auth == YouTubeAuthentication::None
+        && let Some(extractor_args) = anonymous_extractor_args
+    {
+        command.args(["--extractor-args", extractor_args]);
     }
     Ok(())
 }
 
-fn configure_youtube_command(command: &mut Command, use_android_client: bool) -> Result<()> {
-    append_youtube_auth_options(
-        command,
-        &load_youtube_authentication(),
-        thorium_user_data_dir().as_deref(),
-        use_android_client,
-    )
+fn run_yt_dlp_once(
+    yt_dlp: &str,
+    options: &[OsString],
+    targets: &[OsString],
+    auth: &YouTubeAuthentication,
+    thorium_root: Option<&Path>,
+    extractor_args: Option<&str>,
+    js_runtimes: &[&str],
+    use_js_runtimes: &mut bool,
+    context_label: &str,
+) -> Result<Output> {
+    loop {
+        let mut command = Command::new(yt_dlp);
+        command.args(options);
+        append_youtube_auth_options(
+            &mut command,
+            auth,
+            thorium_root,
+            extractor_args,
+            if *use_js_runtimes { js_runtimes } else { &[] },
+        )?;
+        let output = command
+            .args(targets)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| context_label.to_string())?;
+        if !output.status.success()
+            && *use_js_runtimes
+            && is_unsupported_js_runtimes_error(&output.stderr)
+        {
+            *use_js_runtimes = false;
+            continue;
+        }
+        return Ok(output);
+    }
+}
+
+fn run_yt_dlp(
+    yt_dlp: &str,
+    options: &[OsString],
+    targets: &[OsString],
+    allow_anonymous_fallback: bool,
+    context_label: &str,
+) -> Result<Output> {
+    let auth = load_youtube_authentication();
+    let thorium_root = thorium_user_data_dir();
+    let js_runtimes = detected_js_runtimes();
+    let fallback_attempts = youtube_anonymous_extractor_attempts();
+    let attempts: &[Option<&str>] =
+        if allow_anonymous_fallback && auth == YouTubeAuthentication::None {
+            &fallback_attempts
+        } else {
+            &[None]
+        };
+    let mut use_js_runtimes = !js_runtimes.is_empty();
+    let mut last_output = None;
+
+    for &extractor_args in attempts {
+        let output = run_yt_dlp_once(
+            yt_dlp,
+            options,
+            targets,
+            &auth,
+            thorium_root.as_deref(),
+            extractor_args,
+            &js_runtimes,
+            &mut use_js_runtimes,
+            context_label,
+        )?;
+        if output.status.success() {
+            return Ok(output);
+        }
+        last_output = Some(output);
+    }
+
+    Ok(last_output.expect("at least one yt-dlp attempt runs"))
 }
 
 fn youtube_request_error(operation: &str, stderr: &[u8]) -> String {
@@ -655,6 +771,7 @@ type SharedChild = Arc<Mutex<Child>>;
 struct FfmpegPcmSource {
     child: SharedChild,
     stdout: ChildStdout,
+    first_sample: Option<f32>,
 }
 
 struct YouTubePlayback {
@@ -704,6 +821,9 @@ impl Iterator for FfmpegPcmSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(sample) = self.first_sample.take() {
+            return Some(sample);
+        }
         let mut bytes = [0; size_of::<f32>()];
         self.stdout.read_exact(&mut bytes).ok()?;
         Some(f32::from_le_bytes(bytes))
@@ -1609,21 +1729,25 @@ fn resolve_tracks(tools: &YouTubeTools, urls: &[String]) -> Result<Vec<YouTubeTr
         "{}",
         tr("msg.resolving_youtube_video_and_playlist_metadata")
     );
-    let mut command = Command::new(&tools.yt_dlp);
-    command.args([
+    let options: Vec<OsString> = [
         "--no-warnings",
         "--ignore-errors",
         "--yes-playlist",
         "--flat-playlist",
         "--print",
         "%(id)s\t%(webpage_url)s\t%(title)S\t%(duration)s",
-    ]);
-    configure_youtube_command(&mut command, false)?;
-    let output = command
-        .args(urls)
-        .stdin(Stdio::null())
-        .output()
-        .context("failed to run yt-dlp")?;
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let targets: Vec<OsString> = urls.iter().map(OsString::from).collect();
+    let output = run_yt_dlp(
+        &tools.yt_dlp,
+        &options,
+        &targets,
+        true,
+        "failed to run yt-dlp",
+    )?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         bail!(
@@ -1810,19 +1934,22 @@ fn active_chapter(chapters: &[YouTubeChapter], position: Duration) -> Option<usi
 }
 
 fn resolve_chapters(tools: &YouTubeTools, track: &YouTubeTrack) -> Result<Vec<YouTubeChapter>> {
-    let mut command = Command::new(&tools.yt_dlp);
-    command.args([
+    let options: Vec<OsString> = [
         "--no-warnings",
         "--no-playlist",
         "--skip-download",
         "--dump-single-json",
-    ]);
-    configure_youtube_command(&mut command, true)?;
-    let output = command
-        .arg(&track.webpage_url)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to retrieve chapters for {}", track.title))?;
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let output = run_yt_dlp(
+        &tools.yt_dlp,
+        &options,
+        &[OsString::from(&track.webpage_url)],
+        true,
+        &format!("failed to retrieve chapters for {}", track.title),
+    )?;
     if !output.status.success() {
         bail!(
             "{}",
@@ -1955,19 +2082,22 @@ fn resolve_transcript(tools: &YouTubeTools, track: &YouTubeTrack) -> Result<Opti
         return Ok(Some(transcript));
     }
 
-    let mut metadata_command = Command::new(&tools.yt_dlp);
-    metadata_command.args([
+    let metadata_options: Vec<OsString> = [
         "--no-warnings",
         "--no-playlist",
         "--skip-download",
         "--dump-single-json",
-    ]);
-    configure_youtube_command(&mut metadata_command, true)?;
-    let metadata_output = metadata_command
-        .arg(&track.webpage_url)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to inspect captions for {}", track.title))?;
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let metadata_output = run_yt_dlp(
+        &tools.yt_dlp,
+        &metadata_options,
+        &[OsString::from(&track.webpage_url)],
+        true,
+        &format!("failed to inspect captions for {}", track.title),
+    )?;
     if !metadata_output.status.success() {
         return Ok(None);
     }
@@ -1990,29 +2120,32 @@ fn resolve_transcript(tools: &YouTubeTools, track: &YouTubeTrack) -> Result<Opti
         }
     }
     let output_template = cache_dir.join(&temp_stem);
-    let mut command = Command::new(&tools.yt_dlp);
-    command.args([
+    let mut options: Vec<OsString> = [
         "--no-warnings",
         "--no-playlist",
         "--skip-download",
         "--sub-format",
         "vtt",
         "--sub-langs",
-    ]);
-    configure_youtube_command(&mut command, true)?;
-    command.arg(&choice.language);
-    if choice.automatic {
-        command.arg("--write-auto-subs");
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    options.push(OsString::from(&choice.language));
+    options.push(OsString::from(if choice.automatic {
+        "--write-auto-subs"
     } else {
-        command.arg("--write-subs");
-    }
-    let output = command
-        .arg("-o")
-        .arg(&output_template)
-        .arg(&track.webpage_url)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to download transcript for {}", track.title))?;
+        "--write-subs"
+    }));
+    options.push(OsString::from("-o"));
+    options.push(output_template.into_os_string());
+    let output = run_yt_dlp(
+        &tools.yt_dlp,
+        &options,
+        &[OsString::from(&track.webpage_url)],
+        true,
+        &format!("failed to download transcript for {}", track.title),
+    )?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -2141,15 +2274,32 @@ fn parse_webvtt_transcript(text: &str) -> Option<Lyrics> {
 }
 
 fn youtube_stream_format() -> &'static str {
-    // Prefer audio-only Opus/AAC for quality, then fall back to progressive MP4 for compatibility.
-    // Keep itag 18 available because its front-loaded index has historically made seeking reliable.
-    "251/140/18/bestaudio/best"
+    // Prefer HLS audio (234/233) when unauthenticated because direct HTTPS DASH URLs
+    // frequently return HTTP 403 Forbidden without cookies or a PO token.
+    "234/233/bestaudio[protocol*=m3u8]/bestaudio[protocol^=http]/bestaudio/18/best"
 }
 
-fn youtube_extractor_args() -> &'static str {
-    // ponytail: Android currently avoids rejected ANDROID_VR stream signatures. Add client fallback
-    // probing if YouTube starts varying working clients by video or account.
-    "youtube:player_client=android"
+fn youtube_stream_attempts(
+    auth: &YouTubeAuthentication,
+) -> Vec<(Option<&'static str>, &'static str)> {
+    const DIRECT_AUDIO_FORMAT: &str = "251/140/bestaudio[protocol^=http]/bestaudio/18/best";
+    if *auth == YouTubeAuthentication::None {
+        vec![
+            (None, youtube_stream_format()),
+            (None, DIRECT_AUDIO_FORMAT),
+            (
+                Some("youtube:player_client=tv_simply,android_vr,web_embedded"),
+                "bestaudio/18/best",
+            ),
+        ]
+    } else {
+        vec![(None, DIRECT_AUDIO_FORMAT), (None, youtube_stream_format())]
+    }
+}
+
+fn is_hls_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains(".m3u8") || lower.contains("/hls_playlist/")
 }
 
 fn parse_resolved_audio_stream(line: &str) -> Option<ResolvedAudioStream> {
@@ -2160,15 +2310,17 @@ fn parse_resolved_audio_stream(line: &str) -> Option<ResolvedAudioStream> {
     if url.is_empty() {
         return None;
     }
+    let base_format_id = format_id.split('-').next().unwrap_or(format_id);
     let bitrate_kbps = abr
         .parse::<f64>()
         .ok()
         .filter(|value| value.is_finite() && *value > 0.0)
         .map(|value| value.round() as u32)
-        .or_else(|| match format_id {
+        .or_else(|| match base_format_id {
             "251" => Some(160),
-            "140" => Some(128),
+            "234" | "140" => Some(128),
             "18" => Some(96),
+            "233" => Some(48),
             _ => None,
         });
     Some(ResolvedAudioStream {
@@ -2177,27 +2329,47 @@ fn parse_resolved_audio_stream(line: &str) -> Option<ResolvedAudioStream> {
     })
 }
 
-fn resolve_audio_url(tools: &YouTubeTools, track: &YouTubeTrack) -> Result<ResolvedAudioStream> {
-    let mut command = Command::new(&tools.yt_dlp);
-    command.args([
+fn resolve_audio_url_for(
+    tools: &YouTubeTools,
+    track: &YouTubeTrack,
+    auth: &YouTubeAuthentication,
+    thorium_root: Option<&Path>,
+    extractor_args: Option<&str>,
+    format: &str,
+    js_runtimes: &[&str],
+    use_js_runtimes: &mut bool,
+) -> Result<ResolvedAudioStream> {
+    let options: Vec<OsString> = [
         "--no-warnings",
         "--no-playlist",
         "--format",
-        youtube_stream_format(),
+        format,
         "--print",
         "%(format_id)s\t%(url)s\t%(abr)s",
-    ]);
-    configure_youtube_command(&mut command, true)?;
-    let output = command
-        .arg(&track.webpage_url)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to resolve {}", track.title))?;
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    let output = run_yt_dlp_once(
+        &tools.yt_dlp,
+        &options,
+        &[OsString::from(&track.webpage_url)],
+        auth,
+        thorium_root,
+        extractor_args,
+        js_runtimes,
+        use_js_runtimes,
+        &format!("failed to resolve {}", track.title),
+    )?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         bail!(
             "{}",
-            youtube_request_error("yt-dlp failed to resolve audio stream", error.as_bytes())
+            youtube_request_error_for(
+                auth,
+                "yt-dlp failed to resolve audio stream",
+                error.as_bytes()
+            )
         );
     }
     String::from_utf8_lossy(&output.stdout)
@@ -2224,9 +2396,10 @@ fn spawn_ffmpeg_source(
         "1",
         "-reconnect_delay_max",
         "5",
-        "-seekable",
-        "1",
     ]);
+    if !is_hls_url(media_url) {
+        command.args(["-seekable", "1"]);
+    }
     if !offset.is_zero() {
         command
             .arg("-ss")
@@ -2253,15 +2426,29 @@ fn spawn_ffmpeg_source(
         .stderr(Stdio::null())
         .spawn()
         .context("failed to start FFmpeg")?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .context("failed to open FFmpeg audio pipe")?;
+    let mut first_bytes = [0; size_of::<f32>()];
+    // Read the first PCM sample synchronously so HTTP 403 / stream-open errors fail over
+    // to the next format or client instead of starting a dead sink.
+    let first_sample = match stdout.read_exact(&mut first_bytes) {
+        Ok(()) => Some(f32::from_le_bytes(first_bytes)),
+        Err(_) => {
+            let status = child.wait().context("failed waiting for FFmpeg")?;
+            if !status.success() {
+                bail!("FFmpeg failed to open YouTube audio stream");
+            }
+            None
+        }
+    };
     let child = Arc::new(Mutex::new(child));
     Ok((
         FfmpegPcmSource {
             child: Arc::clone(&child),
             stdout,
+            first_sample,
         },
         child,
     ))
@@ -2294,6 +2481,52 @@ fn playback_from_url(
     })
 }
 
+fn open_track_playback(
+    stream: &OutputStream,
+    tools: &YouTubeTools,
+    track: &YouTubeTrack,
+    volume: f32,
+    offset: Duration,
+    rate: f32,
+    paused: bool,
+) -> Result<YouTubePlayback> {
+    let auth = load_youtube_authentication();
+    let thorium_root = thorium_user_data_dir();
+    let js_runtimes = detected_js_runtimes();
+    let mut use_js_runtimes = !js_runtimes.is_empty();
+    let mut last_error = None;
+
+    for (extractor_args, format) in youtube_stream_attempts(&auth) {
+        match resolve_audio_url_for(
+            tools,
+            track,
+            &auth,
+            thorium_root.as_deref(),
+            extractor_args,
+            format,
+            &js_runtimes,
+            &mut use_js_runtimes,
+        )
+        .and_then(|resolved| {
+            playback_from_url(
+                stream,
+                tools,
+                resolved.url,
+                resolved.bitrate_kbps,
+                volume,
+                offset,
+                rate,
+                paused,
+            )
+        }) {
+            Ok(playback) => return Ok(playback),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("failed to open YouTube audio stream")))
+}
+
 fn start_track(
     stream: &OutputStream,
     tools: &YouTubeTools,
@@ -2301,17 +2534,7 @@ fn start_track(
     volume: f32,
     rate: f32,
 ) -> Result<YouTubePlayback> {
-    let resolved = resolve_audio_url(tools, track)?;
-    playback_from_url(
-        stream,
-        tools,
-        resolved.url,
-        resolved.bitrate_kbps,
-        volume,
-        Duration::ZERO,
-        rate,
-        false,
-    )
+    open_track_playback(stream, tools, track, volume, Duration::ZERO, rate, false)
 }
 
 fn replace_track(
@@ -2332,10 +2555,12 @@ fn restart_playback(
     playback: &mut YouTubePlayback,
     stream: &OutputStream,
     tools: &YouTubeTools,
+    track: &YouTubeTrack,
     volume: f32,
     offset: Duration,
     rate: f32,
 ) -> Result<()> {
+    let paused = playback.is_paused();
     let replacement = playback_from_url(
         stream,
         tools,
@@ -2344,8 +2569,9 @@ fn restart_playback(
         volume,
         offset,
         rate,
-        playback.is_paused(),
-    )?;
+        paused,
+    )
+    .or_else(|_| open_track_playback(stream, tools, track, volume, offset, rate, paused))?;
     playback.stop();
     *playback = replacement;
     Ok(())
@@ -2531,28 +2757,20 @@ fn play_youtube_tracks(
                 let can_retry = interruption != PlaybackInterruption::Stream || stream_failures < 3;
                 if can_retry {
                     let replacement_playback = |stream: &OutputStream| {
-                        if changed_track {
-                            start_track(stream, tools, &tracks[index], volume, rate).inspect(
-                                |replacement| {
-                                    if paused {
-                                        replacement.pause();
-                                    }
-                                },
-                            )
+                        let start_offset = if changed_track {
+                            Duration::ZERO
                         } else {
-                            resolve_audio_url(tools, &tracks[index]).and_then(|resolved| {
-                                playback_from_url(
-                                    stream,
-                                    tools,
-                                    resolved.url,
-                                    resolved.bitrate_kbps,
-                                    volume,
-                                    offset,
-                                    rate,
-                                    paused,
-                                )
-                            })
-                        }
+                            offset
+                        };
+                        open_track_playback(
+                            stream,
+                            tools,
+                            &tracks[index],
+                            volume,
+                            start_offset,
+                            rate,
+                            paused,
+                        )
                     };
 
                     if interruption == PlaybackInterruption::Stream {
@@ -2747,6 +2965,7 @@ fn play_youtube_tracks(
                     &mut playback,
                     output.stream(),
                     tools,
+                    &tracks[index],
                     volume,
                     segment.end,
                     rate,
@@ -2867,6 +3086,7 @@ fn play_youtube_tracks(
                             &mut playback,
                             output.stream(),
                             tools,
+                            &tracks[index],
                             volume,
                             chapter.start,
                             rate,
@@ -2990,7 +3210,15 @@ fn play_youtube_tracks(
                     key.code == KeyCode::Right,
                 );
                 last_skipped = None;
-                restart_playback(&mut playback, output.stream(), tools, volume, target, rate)?;
+                restart_playback(
+                    &mut playback,
+                    output.stream(),
+                    tools,
+                    &tracks[index],
+                    volume,
+                    target,
+                    rate,
+                )?;
             }
             KeyCode::Up | KeyCode::Char('+') | KeyCode::Char('=') => {
                 volume = (volume + 0.10).min(MAX_VOLUME);
@@ -3009,7 +3237,15 @@ fn play_youtube_tracks(
                 if next_rate != rate {
                     let elapsed = playback.elapsed(tracks[index].duration);
                     rate = next_rate;
-                    restart_playback(&mut playback, output.stream(), tools, volume, elapsed, rate)?;
+                    restart_playback(
+                        &mut playback,
+                        output.stream(),
+                        tools,
+                        &tracks[index],
+                        volume,
+                        elapsed,
+                        rate,
+                    )?;
                 }
             }
             KeyCode::Char('s') => sponsor_enabled = !sponsor_enabled,
@@ -3209,15 +3445,15 @@ mod youtube_tests {
         ChapterLoadState, ChaptersMenu, PlaybackInterruption, SPONSORBLOCK_CATEGORIES,
         SponsorBlockSettings, SponsorSegment, TranscriptChoice, YouTubeTools, active_chapter,
         chapter_menu_rows, choose_transcript, compare_versions, install_staged_tool,
-        installed_version, is_portable_ffmpeg, is_portable_yt_dlp, logical_elapsed,
+        installed_version, is_hls_url, is_portable_ffmpeg, is_portable_yt_dlp, logical_elapsed,
         parse_resolved_audio_stream, parse_sponsor_segments, parse_sponsorblock_settings,
         parse_webvtt_transcript, parse_youtube_chapters, parse_youtube_track_line,
         parse_yt_dlp_release, playback_ended_early, playback_interruption,
         portable_ffmpeg_update_paths, portable_tool_pair, portable_yt_dlp_update_paths,
         recovery_message, relocated_portable_tools, resume_gap_detected, seek_target,
         serialize_sponsorblock_settings, sponsor_skip_target, sponsorblock_categories_json,
-        stepped_rate, update_status, youtube_extractor_args, youtube_playback_controls,
-        youtube_stream_format,
+        stepped_rate, update_status, youtube_anonymous_extractor_attempts,
+        youtube_playback_controls, youtube_stream_attempts, youtube_stream_format,
     };
 
     #[test]
@@ -3394,24 +3630,85 @@ mod youtube_tests {
     }
 
     #[test]
-    fn youtube_stream_uses_android_client_and_classifies_recovery() {
-        assert_eq!(youtube_stream_format(), "251/140/18/bestaudio/best");
-        assert_eq!(youtube_extractor_args(), "youtube:player_client=android");
+    fn youtube_stream_uses_default_clients_with_anonymous_fallback_and_classifies_recovery() {
+        use super::YouTubeAuthentication as Auth;
+
+        assert_eq!(
+            youtube_stream_format(),
+            "234/233/bestaudio[protocol*=m3u8]/bestaudio[protocol^=http]/bestaudio/18/best"
+        );
+        assert_eq!(
+            youtube_anonymous_extractor_attempts(),
+            [
+                None,
+                Some("youtube:player_client=tv_simply,android_vr,web_embedded"),
+            ]
+        );
+        let anon_attempts = youtube_stream_attempts(&Auth::None);
+        assert_eq!(anon_attempts.len(), 3);
+        assert_eq!(anon_attempts[0], (None, youtube_stream_format()));
+        assert_eq!(
+            anon_attempts[1],
+            (None, "251/140/bestaudio[protocol^=http]/bestaudio/18/best")
+        );
+        assert_eq!(
+            anon_attempts[2],
+            (
+                Some("youtube:player_client=tv_simply,android_vr,web_embedded"),
+                "bestaudio/18/best"
+            )
+        );
+        let auth_attempts = youtube_stream_attempts(&Auth::CookiesFile {
+            path: "cookies.txt".into(),
+        });
+        assert_eq!(auth_attempts.len(), 2);
+        assert_eq!(
+            auth_attempts[0],
+            (None, "251/140/bestaudio[protocol^=http]/bestaudio/18/best")
+        );
+        assert_eq!(auth_attempts[1], (None, youtube_stream_format()));
+
+        assert!(is_hls_url(
+            "https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1"
+        ));
+        assert!(is_hls_url("https://example.test/audio.m3u8"));
+        assert!(!is_hls_url(
+            "https://rr1.googlevideo.com/videoplayback?itag=251"
+        ));
+
         let resolved =
             parse_resolved_audio_stream("251\thttps://example.test/audio\t146.721").unwrap();
         assert_eq!(resolved.url, "https://example.test/audio");
         assert_eq!(resolved.bitrate_kbps, Some(147));
         assert_eq!(
-            parse_resolved_audio_stream("251\thttps://example.test/audio\tNA")
+            parse_resolved_audio_stream("234-14\thttps://example.test/hls\tNA")
+                .unwrap()
+                .bitrate_kbps,
+            Some(128)
+        );
+        assert_eq!(
+            parse_resolved_audio_stream("233\thttps://example.test/hls\tNA")
+                .unwrap()
+                .bitrate_kbps,
+            Some(48)
+        );
+        assert_eq!(
+            parse_resolved_audio_stream("251-14\thttps://example.test/audio\tNA")
                 .unwrap()
                 .bitrate_kbps,
             Some(160)
         );
         assert_eq!(
-            parse_resolved_audio_stream("140\thttps://example.test/audio\tNA")
+            parse_resolved_audio_stream("140-drc\thttps://example.test/audio\tNA")
                 .unwrap()
                 .bitrate_kbps,
             Some(128)
+        );
+        assert_eq!(
+            parse_resolved_audio_stream("18\thttps://example.test/audio\tNA")
+                .unwrap()
+                .bitrate_kbps,
+            Some(96)
         );
         assert_eq!(
             playback_interruption(false, false, true),
@@ -3802,21 +4099,67 @@ mod youtube_tests {
     }
 
     #[test]
-    fn youtube_authentication_cookies_file_and_android_client_flags() {
+    fn youtube_authentication_cookies_file_js_runtimes_and_extractor_fallback_flags() {
         use super::{
-            YouTubeAuthentication as Auth, append_youtube_auth_options, youtube_auth_arguments,
+            YouTubeAuthentication as Auth, append_youtube_auth_options, detect_js_runtimes_in_path,
+            is_unsupported_js_runtimes_error, youtube_auth_arguments,
         };
         use std::process::Command;
 
         let mut command = Command::new("yt-dlp");
-        append_youtube_auth_options(&mut command, &Auth::None, None, true).unwrap();
+        append_youtube_auth_options(&mut command, &Auth::None, None, None, &["node"]).unwrap();
         assert_eq!(
             command
                 .get_args()
                 .map(|arg| arg.to_string_lossy().to_string())
                 .collect::<Vec<_>>(),
-            ["--extractor-args", "youtube:player_client=android"]
+            ["--js-runtimes", "node"]
         );
+
+        let mut fallback_command = Command::new("yt-dlp");
+        append_youtube_auth_options(
+            &mut fallback_command,
+            &Auth::None,
+            None,
+            Some("youtube:player_client=tv_simply,android_vr,web_embedded"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect::<Vec<_>>(),
+            [
+                "--extractor-args",
+                "youtube:player_client=tv_simply,android_vr,web_embedded"
+            ]
+        );
+
+        let runtime_dir = std::env::temp_dir().join(format!(
+            "music-terminal-js-runtimes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::write(runtime_dir.join("node.exe"), b"").unwrap();
+        fs::write(runtime_dir.join("qjs.exe"), b"").unwrap();
+        let path_env = std::env::join_paths([&runtime_dir]).unwrap();
+        assert_eq!(
+            detect_js_runtimes_in_path(Some(path_env.as_os_str())),
+            vec!["node", "quickjs"]
+        );
+        fs::remove_dir_all(&runtime_dir).unwrap();
+
+        assert!(is_unsupported_js_runtimes_error(
+            b"yt-dlp: error: no such option: --js-runtimes\n"
+        ));
+        assert!(!is_unsupported_js_runtimes_error(
+            b"ERROR: Requested format is not available"
+        ));
 
         let path =
             std::env::temp_dir().join(format!("music-terminal-auth-{}.txt", std::process::id()));
@@ -3827,14 +4170,23 @@ mod youtube_tests {
         fs::write(&path, b"# Netscape HTTP Cookie File\n").unwrap();
 
         let mut command = Command::new("yt-dlp");
-        append_youtube_auth_options(&mut command, &auth, None, true).unwrap();
+        append_youtube_auth_options(
+            &mut command,
+            &auth,
+            None,
+            Some("youtube:player_client=tv_simply,android_vr,web_embedded"),
+            &["node"],
+        )
+        .unwrap();
         let args = command
             .get_args()
             .map(|arg| arg.to_os_string())
             .collect::<Vec<_>>();
         assert_eq!(args[0], "--cookies");
         assert_eq!(args[1], path.as_os_str());
-        assert_eq!(args.len(), 2);
+        assert_eq!(args[2], "--js-runtimes");
+        assert_eq!(args[3], "node");
+        assert_eq!(args.len(), 4);
         fs::remove_file(path).unwrap();
     }
 
